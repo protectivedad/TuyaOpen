@@ -202,6 +202,16 @@ mqtt_client_status_t mqtt_client_connect(void *client)
     }
 
     bool pSessionPresent = false;
+    char will_topic[64];
+    snprintf(will_topic, sizeof(will_topic), "tele/%s/LWT", context->config.clientid);
+    const MQTTPublishInfo_t will_info = {
+        .qos = MQTTQoS1,
+        .retain = true,
+        .pTopicName = will_topic,
+        .topicNameLength = strlen(will_topic),
+        .pPayload = "Offline",
+        .payloadLength = 7,
+    };
 
     /* Send MQTT CONNECT packet to broker. */
     mqtt_status = MQTT_Connect(&context->mqclient,
@@ -213,7 +223,7 @@ mqtt_client_status_t mqtt_client_connect(void *client)
                                                           .userNameLength = strlen(context->config.username),
                                                           .pPassword = context->config.password,
                                                           .passwordLength = strlen(context->config.password)},
-                               NULL, context->config.timeout_ms, &pSessionPresent);
+                               &will_info, context->config.timeout_ms, &pSessionPresent);
     if (MQTTSuccess != mqtt_status) {
         log_error("mqtt connect err: %s(%d)", MQTT_Status_strerror(mqtt_status), mqtt_status);
         tuya_transporter_close(context->network);
@@ -296,6 +306,7 @@ uint16_t mqtt_client_publish(void *client, const char *topic, const uint8_t *pay
 
     mqtt_status = MQTT_Publish(&context->mqclient,
                                &(const MQTTPublishInfo_t){.qos = qos,
+                                                          .retain = (strstr(topic, "/LWT") != NULL),
                                                           .pTopicName = topic,
                                                           .topicNameLength = strlen(topic),
                                                           .pPayload = payload,
