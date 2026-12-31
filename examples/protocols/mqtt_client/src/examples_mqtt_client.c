@@ -30,21 +30,29 @@
 #define PIN_RELAY			TUYA_GPIO_NUM_8		/* P8: Relay (active-high) */
 
 /* --- 2. Wi-Fi & Mosquitto Configuration --- */
-#define WIFI_SSID			"YOUR_WIFI_SSID"
-#define WIFI_PASSWORD		"YOUR_WIFI_PASSWORD"
-
 #define MQTT_BROKER_HOST	"YOUR_MQTT_BROKER_HOST"
 #define MQTT_BROKER_PORT	8883
 
 #define NTP_SERVER_IP		"YOUR_NTP_SERVER_IP"
+#define WEB_AUTH_USER		"admin"
 
+#define KV_KEY_WIFI_SSID	"wifi_ssid"
+#define KV_KEY_WIFI_PASS	"wifi_pass"
 #define KV_KEY_MQTT_USER	"mqtt_user"
-#define KV_KEY_MQTT_PASS	"mqtt_pass"	
+#define KV_KEY_MQTT_PASS	"mqtt_pass"
+#define KV_KEY_WEB_PASS		"web_pass"
 
-#define TELE_PERIOD_SEC		300
-
+static char wifi_ssid[36]		= {0};
+static char wifi_password[68]		= {0};
 static char mqtt_client_id[32]		= {0};
 static char mqtt_password[64]		= {0};
+static char web_password[64]		= {0};
+static char scan_opts[1024]		= {0};
+
+
+static volatile bool ap_setup_mode	= false;
+
+#define TELE_PERIOD_SEC		300
 
 /* Tasmota-style dynamic topic buffers */
 static char topic_cmnd_wildcard[64]	= {0};
@@ -237,11 +245,6 @@ static void parse_form_field(const char *body, const char *key, char *out, size_
 }
 
 /* --- 6. Web Server (Relay State + MQTT Credentials + OTA Upload) --- */
-#define WEB_AUTH_USER		"admin"
-#define KV_KEY_WEB_PASS		"web_pass"
-
-static char web_password[64]	= {0};
-
 static const char HTML_REDIRECT[] =
 	"HTTP/1.1 303 See Other\r\nLocation: /\r\nConnection: close\r\n\r\n";
 
@@ -546,6 +549,61 @@ static bool check_http_basic_auth(const char *req_headers)
 	return (strncmp(auth, expected_hdr, strlen(expected_hdr)) == 0);
 }
 
+static const char HTML_WIFI_SETUP_FMT[] =
+	"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+	"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+	"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+	"<title>%s - Wi-Fi Setup</title>"
+	"<style>"
+	"body{background:#252525;color:#eaeaea;font-family:verdana,sans-serif;text-align:center;margin:0;padding:12px}"
+	".wrap{max-width:340px;margin:0 auto;text-align:left}"
+	"h2,h3{text-align:center;margin:6px 0;font-weight:normal}"
+	"h3{font-size:1em;color:#aaa;margin-bottom:14px}"
+	"fieldset{border:1px solid #444;border-radius:5px;padding:12px;margin:14px 0;background:#1e1e1e}"
+	"legend{color:#1fa3ec;font-weight:bold;padding:0 6px;font-size:.9em}"
+	"label{display:block;font-size:.85em;margin-top:8px;color:#ccc}"
+	"select,input{width:100%%;box-sizing:border-box;padding:8px;margin-top:4px;background:#333;color:#fff;border:1px solid #555;border-radius:4px}"
+	"button{width:100%%;padding:11px;margin:10px 0 2px;border:0;border-radius:4px;background:#1fa3ec;color:#fff;font-size:1.05em;font-weight:bold;cursor:pointer}"
+	"button:hover{background:#0e70a4}"
+	".bsec{background:#444}.bsec:hover{background:#555}"
+	"</style></head><body><div class='wrap'>"
+	"<h2>%s</h2><h3>Wi-Fi Configuration</h3>"
+	"<fieldset><legend>Select Wi-Fi Network</legend>"
+	"<form method='POST' action='/wifisave'>"
+	"<label>Scanned Networks</label>"
+	"<select onchange=\"document.getElementById('s').value=this.value\">"
+	"<option value=''>-- Choose Network --</option>%s</select>"
+	"<label>SSID</label>"
+	"<input id='s' type='text' name='ssid' required>"
+	"<label>Wi-Fi Password</label>"
+	"<input type='password' name='wfpwd'>"
+	"<button type='submit'>Save &amp; Connect</button></form>"
+	"<form method='GET' action='/'><button type='submit' class='bsec'>Rescan Networks</button></form>"
+	"</fieldset></div></body></html>";
+
+static void build_wifi_scan_options(char *out, size_t out_size)
+{
+	AP_IF_S *ap_list = NULL;
+	uint32_t ap_num = 0;
+	size_t pos = 0;
+	out[0] = '\0';
+
+	if (tal_wifi_all_ap_scan(&ap_list, &ap_num) == OPRT_OK && ap_list && ap_num > 0) {
+		uint32_t limit = ap_num > 15 ? 15 : ap_num;
+		for (uint32_t i = 0; i < limit; i++) {
+			if (ap_list[i].ssid[0] == '\0')
+				continue;
+			int n = snprintf(out + pos, out_size - pos,
+					 "<option value='%s'>%s (%d dBm)</option>",
+					 ap_list[i].ssid, ap_list[i].ssid, ap_list[i].rssi);
+			if (n < 0 || (size_t)n >= out_size - pos)
+				break;
+			pos += (size_t)n;
+		}
+		tal_wifi_release_ap(ap_list);
+	}
+}
+
 static void http_config_server_task(void *arg)
 {
 	int server_fd = lwip_socket(AF_INET, SOCK_STREAM, 0);
@@ -595,6 +653,36 @@ static void http_config_server_task(void *arg)
 					break;
 				len += extra;
 				req_buf[len] = '\0';
+			}
+
+			if (ap_setup_mode) {
+				if (strncmp(req_buf, "POST /wifisave", 14) == 0) {
+					char *body = strstr(req_buf, "\r\n\r\n");
+					if (body) {
+						body += 4;
+						char new_ssid[36] = {0};
+						char new_wfpwd[68] = {0};
+						parse_form_field(body, "ssid", new_ssid, sizeof(new_ssid));
+						parse_form_field(body, "wfpwd", new_wfpwd, sizeof(new_wfpwd));
+
+						if (strlen(new_ssid) > 0) {
+							tal_kv_set(KV_KEY_WIFI_SSID, (uint8_t *)new_ssid, strlen(new_ssid) + 1);
+							tal_kv_set(KV_KEY_WIFI_PASS, (uint8_t *)new_wfpwd, strlen(new_wfpwd) + 1);
+							PR_INFO("Saved Wi-Fi SSID [%s], rebooting...", new_ssid);
+							lwip_send(client_fd, HTML_REBOOTING, strlen(HTML_REBOOTING), 0);
+							lwip_close(client_fd);
+							lwip_close(server_fd);
+							tal_system_sleep(300);
+							safe_device_reboot();
+						}
+					}
+				}
+
+				int resp_len = snprintf(resp_buf, sizeof(resp_buf), HTML_WIFI_SETUP_FMT,
+							mqtt_client_id, mqtt_client_id, scan_opts);
+				lwip_send(client_fd, resp_buf, resp_len, 0);
+				lwip_close(client_fd);
+				continue;
 			}
 
 			if (!check_http_basic_auth(req_buf)) {
@@ -696,36 +784,63 @@ static void http_config_server_task(void *arg)
 }
 
 /* --- 7. Background Button & Status LED Task (P6 & P7) --- */
+#define BUTTON_HOLD_RESET_MS	10000
+
 static void button_and_led_task(void *arg)
 {
 	TUYA_GPIO_LEVEL_E stable_level = TUYA_GPIO_LEVEL_HIGH;
 	TUYA_GPIO_LEVEL_E raw_last     = TUYA_GPIO_LEVEL_HIGH;
 	SYS_TIME_T change_ms           = 0;
+	SYS_TIME_T press_start_ms      = 0;
 	SYS_TIME_T last_blink_ms       = 0;
 	bool blink_state               = false;
+	bool reset_triggered           = false;
 
 	while (1) {
 		TUYA_GPIO_LEVEL_E cur_level = TUYA_GPIO_LEVEL_HIGH;
 		tkl_gpio_read(PIN_BUTTON, &cur_level);
 		SYS_TIME_T now = tal_system_get_millisecond();
 
-		/* Reset stability timer whenever raw pin reading changes */
+		/* 1. 50 ms stable-state debouncer */
 		if (cur_level != raw_last) {
 			raw_last = cur_level;
 			change_ms = now;
 		} else if (cur_level != stable_level && (now - change_ms) >= 50) {
-			/* Pin has remained continuously at cur_level for 50 ms */
 			stable_level = cur_level;
 
-			/* Trigger only on confirmed release (LOW -> HIGH) */
-			if (stable_level == TUYA_GPIO_LEVEL_HIGH) {
+			if (stable_level == TUYA_GPIO_LEVEL_LOW) {
+				press_start_ms = now;
+				reset_triggered = false;
+			} else if (!reset_triggered) {
+				/* Short press released (< 10s): toggle relay */
 				set_relay_state(!power_state);
 				PR_INFO("Button P6 released -> Relay P8 is now %s", power_state ? "ON" : "OFF");
 				publish_tasmota_power_stat(mqtt_client_handle);
 			}
 		}
 
-		/* P7 Abnormal Indicator */
+		/* 2. Check for 10-second continuous hold */
+		if (stable_level == TUYA_GPIO_LEVEL_LOW && !reset_triggered &&
+		    (now - press_start_ms) >= BUTTON_HOLD_RESET_MS) {
+			reset_triggered = true;
+			PR_WARN("Button P6 held for 10s -> Resetting settings to defaults!");
+
+			/* Rapidly flash P7 5 times as visual confirmation */
+			for (int i = 0; i < 10; i++) {
+				set_wifi_led((i % 2) == 0);
+				tal_system_sleep(100);
+			}
+
+			tal_kv_del(KV_KEY_MQTT_USER);
+			tal_kv_del(KV_KEY_MQTT_PASS);
+			tal_kv_del(KV_KEY_WEB_PASS);
+			tal_kv_del(KV_KEY_WIFI_SSID);
+			tal_kv_del(KV_KEY_WIFI_PASS);
+
+			safe_device_reboot();
+		}
+
+		/* 3. P7 Abnormal Indicator */
 		if (!wifi_connected || ota_in_progress) {
 			if (now - last_blink_ms >= 250) {
 				last_blink_ms = now;
@@ -833,10 +948,57 @@ static void tuya_app_thread(void *arg)
 	TUYA_LwIP_Init();
 #endif
 
+	generate_default_client_id();
+
+	uint8_t *saved_ssid = NULL, *saved_wfpwd = NULL;
+	size_t ssid_len = 0, wfpwd_len = 0;
+	if (tal_kv_get(KV_KEY_WIFI_SSID, &saved_ssid, &ssid_len) == OPRT_OK && saved_ssid && ssid_len > 1) {
+		strncpy(wifi_ssid, (char *)saved_ssid, sizeof(wifi_ssid) - 1);
+		tal_kv_free(saved_ssid);
+	}
+	if (tal_kv_get(KV_KEY_WIFI_PASS, &saved_wfpwd, &wfpwd_len) == OPRT_OK && saved_wfpwd && wfpwd_len > 0) {
+		strncpy(wifi_password, (char *)saved_wfpwd, sizeof(wifi_password) - 1);
+		tal_kv_free(saved_wfpwd);
+	}
+
+	if (strlen(wifi_ssid) == 0) {
+		ap_setup_mode = true;
+
+		/* 1. Scan nearby networks in STA mode before starting SoftAP */
+		tal_wifi_set_work_mode(WWM_STATION);
+		build_wifi_scan_options(scan_opts, sizeof(scan_opts));
+
+		/* 2. Start SoftAP with valid beacon interval (ms_interval = 100) */
+		WF_AP_CFG_IF_S ap_cfg = {0};
+		strncpy(ap_cfg.ip.ip, "192.168.176.1", sizeof(ap_cfg.ip.ip) - 1);
+		strncpy(ap_cfg.ip.gw, "192.168.176.1", sizeof(ap_cfg.ip.gw) - 1);
+		strncpy(ap_cfg.ip.mask, "255.255.255.0", sizeof(ap_cfg.ip.mask) - 1);
+		strncpy((char *)ap_cfg.ssid, mqtt_client_id, sizeof(ap_cfg.ssid) - 1);
+		ap_cfg.s_len = strlen((char *)ap_cfg.ssid);
+		ap_cfg.md = WAAM_OPEN;
+		ap_cfg.chan = 6;
+		ap_cfg.max_conn = 2;
+		ap_cfg.ms_interval = 100;
+
+		tal_wifi_set_work_mode(WWM_SOFTAP);
+		OPERATE_RET ap_rt = tal_wifi_ap_start(&ap_cfg);
+		PR_INFO("First boot: SoftAP [%s] start rt=%d at http://192.168.4.1", mqtt_client_id, ap_rt);
+
+		THREAD_HANDLE http_thread = NULL;
+		THREAD_CFG_T thread_cfg = {
+			.thrdname = "http_cfg",
+			.priority = THREAD_PRIO_2,
+			.stackDepth = 1024 * 8,
+		};
+		tal_thread_create_and_start(&http_thread, NULL, NULL, http_config_server_task, NULL, &thread_cfg);
+
+		while (1) {
+			tal_system_sleep(1000);
+		}
+	}
+
 	netmgr_init(NETCONN_WIFI);
 	tal_wifi_lp_disable();
-
-	generate_default_client_id();
 
 	uint8_t *saved_user = NULL, *saved_pass = NULL;
 	size_t user_len = 0, pass_len = 0;
@@ -867,8 +1029,8 @@ static void tuya_app_thread(void *arg)
 	}
 
 	netconn_wifi_info_t wifi_info = {0};
-	strcpy(wifi_info.ssid, WIFI_SSID);
-	strcpy(wifi_info.pswd, WIFI_PASSWORD);
+	strcpy(wifi_info.ssid, wifi_ssid);
+	strcpy(wifi_info.pswd, wifi_password);
 	netmgr_conn_set(NETCONN_WIFI, NETCONN_CMD_SSID_PSWD, &wifi_info);
 
 	uint32_t wait_ms = 0;
